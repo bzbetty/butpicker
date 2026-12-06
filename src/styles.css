@@ -406,6 +406,100 @@ body.resizing-y * {
   padding: 0 4px 4px;
 }
 
+/* Clean up… at the foot of the worktree menu, and the list it opens. */
+.menu-link {
+  justify-self: start;
+  margin-top: 4px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  width: 100%;
+  text-align: left;
+  padding: 6px 4px 2px;
+  cursor: pointer;
+}
+
+.menu-link:hover {
+  color: var(--text);
+}
+
+.cleanup-menu {
+  min-width: 300px;
+}
+
+.cleanup-list {
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.cleanup-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.cleanup-row:hover {
+  background: #30363d;
+}
+
+.cleanup-row.kept {
+  cursor: default;
+  color: var(--text-dim);
+}
+
+.cleanup-row.kept:hover {
+  background: transparent;
+}
+
+.cleanup-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.cleanup-note {
+  color: var(--text-dim);
+  font-size: 10.5px;
+}
+
+.cleanup-row.kept .cleanup-note {
+  color: #d29922;
+}
+
+.cleanup-failed {
+  white-space: pre-wrap;
+  max-width: 480px;
+  color: #f85149;
+  padding: 0 4px;
+}
+
+.cleanup-go {
+  margin-top: 6px;
+  border: 1px solid #f8514966;
+  background: #f851491a;
+  color: #f85149;
+  font: inherit;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.cleanup-go:hover:not(:disabled) {
+  background: #f8514933;
+}
+
+.cleanup-go:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 .add-menu .pane-btn:disabled {
   opacity: 0.3;
   cursor: default;

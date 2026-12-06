@@ -3,11 +3,14 @@ import { TerminalPane, type PaneSpec } from "./pty";
 import { PrsPanel } from "./prs";
 import {
   listWorktrees,
+  removeWorktrees,
+  surveyWorktrees,
   worktreeLabel,
   worktreeName,
   type Project,
   type RunningAppHost,
   type Worktree,
+  type WorktreeSurvey,
 } from "./projects";
 import { getSettings, shellCommandArgs, shellThenCommandArgs, type Profile } from "./settings";
 
@@ -306,6 +309,7 @@ function showWorktreeMenu(
   rows: WorktreeRow[],
   runnable: boolean,
   act: (row: WorktreeRow, action: WorktreeAction) => void,
+  cleanup: () => void,
 ) {
   document.querySelector(".add-menu")?.remove();
   const menu = document.createElement("div");
@@ -349,6 +353,95 @@ function showWorktreeMenu(
     }
     menu.append(line);
   }
+  if (rows.length) {
+    const tidy = document.createElement("button");
+    tidy.className = "menu-link";
+    tidy.textContent = "Clean up…";
+    tidy.title = "Remove worktrees that have nothing in them you'd lose";
+    tidy.onclick = () => {
+      close();
+      cleanup();
+    };
+    menu.append(tidy);
+  }
+  const close = popMenu(anchor, menu);
+}
+
+/** "3h", "2d": how long a worktree has sat untouched. */
+function idleFor(secs: number | null): string {
+  if (secs === null) return "";
+  if (secs < 3600) return `${Math.max(1, Math.round(secs / 60))}m`;
+  if (secs < 86400) return `${Math.round(secs / 3600)}h`;
+  return `${Math.round(secs / 86400)}d`;
+}
+
+/** Touched more recently than this, a clean worktree is likely an agent that hasn't started yet. */
+const FRESH_SECS = 3600;
+
+/**
+ * The cleanup list: a checkbox per worktree that's safe to remove, ticked
+ * unless it was touched in the last hour, and the reason beside each one
+ * that has to stay. `busy` holds worktrees with an app or a pane of ours.
+ */
+function showCleanupMenu(
+  anchor: HTMLElement,
+  surveys: WorktreeSurvey[],
+  busy: Map<string, string>,
+  remove: (paths: string[]) => void,
+) {
+  document.querySelector(".add-menu")?.remove();
+  const menu = document.createElement("div");
+  menu.className = "add-menu cleanup-menu";
+  const head = document.createElement("div");
+  head.className = "worktree-menu-head";
+  menu.append(head);
+
+  const list = document.createElement("div");
+  list.className = "cleanup-list";
+  const boxes: [HTMLInputElement, string][] = [];
+  const rows = surveys.map((s) => ({ ...s, kept: busy.get(s.path) ?? s.kept }));
+  // Removable first, then the ones staying.
+  rows.sort((a, b) => Number(!!a.kept) - Number(!!b.kept) || (b.idleSecs ?? 0) - (a.idleSecs ?? 0));
+  for (const row of rows) {
+    const line = document.createElement("label");
+    line.className = "cleanup-row";
+    if (row.kept) line.classList.add("kept");
+    line.title = row.path;
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.disabled = !!row.kept;
+    box.checked = !row.kept && (row.idleSecs ?? Infinity) >= FRESH_SECS;
+    box.onchange = update;
+    if (!row.kept) boxes.push([box, row.path]);
+    const name = document.createElement("span");
+    name.className = "cleanup-name";
+    name.textContent = worktreeLabel(row.path, row.branch);
+    const note = document.createElement("span");
+    note.className = "cleanup-note";
+    note.textContent = row.kept ?? idleFor(row.idleSecs);
+    line.append(box, name, note);
+    list.append(line);
+  }
+  menu.append(list);
+
+  const go = document.createElement("button");
+  go.className = "cleanup-go";
+  go.onclick = () => {
+    const paths = boxes.filter(([b]) => b.checked).map(([, p]) => p);
+    close();
+    if (paths.length) remove(paths);
+  };
+  menu.append(go);
+
+  function update() {
+    const n = boxes.filter(([b]) => b.checked).length;
+    head.textContent = boxes.length
+      ? `${boxes.length} of ${rows.length} have nothing to lose`
+      : "Every worktree has something in it";
+    go.textContent = `Remove ${n} worktree${n === 1 ? "" : "s"} and merged branches`;
+    go.disabled = n === 0;
+  }
+  update();
   const close = popMenu(anchor, menu);
 }
 
@@ -578,7 +671,39 @@ export class ProjectView {
       else if (action === "dashboard") {
         if (row.host?.dashboardUrl) void openUrl(row.host.dashboardUrl);
       } else if (row.host) void this.onStopAspire?.(row.host.appHostPath);
-    });
+    }, () => void this.cleanupWorktrees());
+  }
+
+  /** Surveys the worktrees, then offers to remove the ones with nothing to lose. */
+  private async cleanupWorktrees(): Promise<void> {
+    const button = this.worktreeButton;
+    const label = button.textContent;
+    button.textContent = "checking…";
+    const surveys = await surveyWorktrees(this.project.path).catch(() => []);
+    button.textContent = label;
+    // An app or a pane of ours means it's in use, however clean it looks.
+    const busy = new Map<string, string>();
+    for (const host of this.worktreeHosts) if (host.worktree) busy.set(host.worktree, "app running");
+    for (const path of this.worktreePanes.keys()) busy.set(path, "pane open");
+    showCleanupMenu(button, surveys, busy, (paths) => void this.removeWorktrees(paths));
+  }
+
+  private async removeWorktrees(paths: string[]): Promise<void> {
+    this.worktreeButton.textContent = `removing ${paths.length}…`;
+    const failed = await removeWorktrees(this.project.path, paths).catch((e) => [String(e)]);
+    await this.refreshWorktrees();
+    if (!failed.length) return;
+    // Usually a file held open by something still running there.
+    const menu = document.createElement("div");
+    menu.className = "add-menu cleanup-menu";
+    const head = document.createElement("div");
+    head.className = "worktree-menu-head";
+    head.textContent = `Couldn't remove ${failed.length}`;
+    const list = document.createElement("div");
+    list.className = "cleanup-list cleanup-failed";
+    list.textContent = failed.join("\n");
+    menu.append(head, list);
+    popMenu(this.worktreeButton, menu);
   }
 
   /**
@@ -659,11 +784,8 @@ export class ProjectView {
       dashboard.classList.toggle("hidden", !this.hostIn(path)?.dashboardUrl);
     }
     const running = this.worktreeHosts.length;
-    // Only a project with a run, or with something already running, has a use for the menu.
-    this.worktreeButton.classList.toggle(
-      "hidden",
-      this.worktrees.length + running === 0 || (!this.run && running === 0),
-    );
+    // Any project with worktrees has a use for the menu, if only to clean them up.
+    this.worktreeButton.classList.toggle("hidden", this.worktrees.length + running === 0);
     this.worktreeButton.classList.toggle("running", running > 0);
     // Words rather than a glyph: there's no fork symbol that reads at this size.
     const count = this.worktreeRows().length;
@@ -672,7 +794,9 @@ export class ProjectView {
     const names = this.worktreeHosts.map(worktreeName);
     this.worktreeButton.title = running
       ? `Aspire running in ${names.join(", ")} — worktrees`
-      : `Run in a worktree (${this.worktrees.length})`;
+      : this.run
+        ? `Run in a worktree, or clean them up (${this.worktrees.length})`
+        : `Worktrees (${this.worktrees.length})`;
     if (!this.run) return;
     this.runButton.title = this.runPane
       ? `Go to ${this.runPane.spec.label} (Ctrl+F5)`

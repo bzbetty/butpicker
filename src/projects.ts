@@ -323,6 +323,20 @@ export const aspireRunning = (paths: string[]) =>
   invoke<Record<string, RunningAppHost[]>>("aspire_running", { paths });
 /** The project's linked worktrees, other than its own checkout. */
 export const listWorktrees = (path: string) => invoke<Worktree[]>("worktrees_list", { path });
+
+/** A worktree as cleanup sees it: whether removing it would lose anything. */
+export interface WorktreeSurvey extends Worktree {
+  /** Why it has to stay, or null when it's safe to remove. */
+  kept: string | null;
+  /** Seconds since anything was checked out or committed there. */
+  idleSecs: number | null;
+}
+
+export const surveyWorktrees = (path: string) =>
+  invoke<WorktreeSurvey[]>("worktrees_survey", { path });
+/** Removes them, and their branches where merged. Returns what failed. */
+export const removeWorktrees = (path: string, trees: string[]) =>
+  invoke<string[]>("worktrees_remove", { path, trees });
 export const aspireStop = (appHostPath: string) => invoke<void>("aspire_stop", { appHostPath });
 export const getSession = () => invoke<Session>("session_get");
 export const saveSession = (open: string[], active: string | null) =>

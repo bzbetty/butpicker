@@ -100,6 +100,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct Worktree {
     path: String,
     branch: Option<String>,
+    /// `git worktree lock`ed: whoever locked it wants it kept.
+    #[serde(skip)]
+    locked: bool,
 }
 
 /// Every worktree git knows for the repo at `dir`, wherever the tool that
@@ -122,16 +125,19 @@ fn worktrees(dir: &str) -> Vec<Worktree> {
         .filter_map(|block| {
             let mut path = None;
             let mut branch = None;
+            let mut locked = false;
             for line in block.lines() {
                 if let Some(p) = line.strip_prefix("worktree ") {
                     path = Some(p.to_string());
                 } else if let Some(b) = line.strip_prefix("branch ") {
                     branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+                } else if line.starts_with("locked") {
+                    locked = true;
                 } else if line.starts_with("prunable") || line == "bare" {
                     return None;
                 }
             }
-            Some(Worktree { path: path?, branch })
+            Some(Worktree { path: path?, branch, locked })
         })
         .collect()
 }
@@ -227,6 +233,116 @@ pub fn worktrees_list(path: String) -> Vec<Worktree> {
         .collect()
 }
 
+fn git(dir: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args(args);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What cleanup makes of a worktree: whether removing it would lose
+/// anything, and how long it has sat untouched.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSurvey {
+    path: String,
+    branch: Option<String>,
+    /// Why it has to stay, or None when nothing would be lost by removing it.
+    kept: Option<String>,
+    /// Seconds since anything was checked out or committed there.
+    idle_secs: Option<u64>,
+}
+
+/// Uncommitted or untracked files, and commits that are on neither a remote
+/// nor the main checkout, are what removing a worktree would lose. Ignored
+/// files (`node_modules`, `bin`) aren't anyone's work.
+fn survey(tree: &Worktree, main_head: &str) -> WorktreeSurvey {
+    let kept = if tree.locked {
+        Some("locked".to_string())
+    } else {
+        match git(&tree.path, &["status", "--porcelain"]) {
+            Err(e) => Some(e),
+            Ok(s) if !s.is_empty() => {
+                let n = s.lines().count();
+                Some(format!("{n} uncommitted file{}", if n == 1 { "" } else { "s" }))
+            }
+            Ok(_) => {
+                let mut args = vec!["rev-list", "--count", "HEAD", "--not", "--remotes"];
+                if !main_head.is_empty() {
+                    args.push(main_head);
+                }
+                match git(&tree.path, &args).map(|n| n.parse::<u32>().unwrap_or(0)) {
+                    Err(e) => Some(e),
+                    Ok(0) => None,
+                    Ok(n) => Some(format!("{n} commit{} not pushed", if n == 1 { "" } else { "s" })),
+                }
+            }
+        }
+    };
+    // A worktree's own HEAD reflog moves on every checkout and commit there,
+    // and, unlike the index, isn't touched by the `git status` above.
+    let idle_secs = git(&tree.path, &["rev-parse", "--absolute-git-dir"]).ok().and_then(|dir| {
+        let dir = PathBuf::from(dir);
+        let modified = fs::metadata(dir.join("logs").join("HEAD"))
+            .or_else(|_| fs::metadata(dir.join("HEAD")))
+            .and_then(|m| m.modified())
+            .ok()?;
+        modified.elapsed().ok().map(|d| d.as_secs())
+    });
+    WorktreeSurvey { path: tree.path.clone(), branch: tree.branch.clone(), kept, idle_secs }
+}
+
+/// Every other worktree of the project, and whether it's safe to remove. A
+/// git call or three each, so they run side by side.
+#[tauri::command(async)]
+pub fn worktrees_survey(path: String) -> Vec<WorktreeSurvey> {
+    let main_head = git(&path, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let main_head = main_head.as_str();
+    let trees = worktrees_list(path);
+    std::thread::scope(|s| {
+        let handles: Vec<_> =
+            trees.iter().map(|tree| s.spawn(move || survey(tree, main_head))).collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    })
+}
+
+/// Removes these worktrees of the project, and each one's branch where git
+/// agrees it's merged, then prunes any whose folder had already gone.
+/// Never `--force`: git itself refuses a worktree with changes in it, so a
+/// file written since the survey is still safe. Returns what failed.
+#[tauri::command(async)]
+pub fn worktrees_remove(path: String, trees: Vec<String>) -> Vec<String> {
+    let known = worktrees(&path);
+    let checked_out: Vec<String> = known.iter().filter_map(|t| t.branch.clone()).collect();
+    let mut failed = Vec::new();
+    for tree in trees {
+        let Some(found) = known.iter().find(|t| t.path == tree) else {
+            failed.push(format!("{tree}: not a worktree of this repository"));
+            continue;
+        };
+        if let Err(e) = git(&path, &["worktree", "remove", &tree]) {
+            failed.push(format!("{tree}: {e}"));
+            continue;
+        }
+        let Some(branch) = &found.branch else { continue };
+        // GitButler's own branches are its business, and a branch still
+        // checked out elsewhere isn't done with.
+        let elsewhere = checked_out.iter().filter(|b| *b == branch).count() > 1;
+        if branch.starts_with("gitbutler/") || elsewhere {
+            continue;
+        }
+        // `-d`, not `-D`: an unmerged branch stays, which is the point.
+        let _ = git(&path, &["branch", "-d", branch]);
+    }
+    let _ = git(&path, &["worktree", "prune"]);
+    failed
+}
+
 /// The AppHosts running under each of these project directories or their
 /// worktrees, by whoever started them: our own run pane, `aspire start` from
 /// an agent, anything.
@@ -271,8 +387,60 @@ mod tests {
             worktree: branch.map(|b| Worktree {
                 path: path.to_string_lossy().into_owned(),
                 branch: Some(b.to_string()),
+                locked: false,
             }),
         }
+    }
+
+    #[test]
+    fn cleanup_removes_only_worktrees_with_nothing_to_lose() {
+        let base = std::env::temp_dir().join(format!("butpicker-tidy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let r = repo.to_string_lossy().into_owned();
+        let run = |dir: &str, args: &[&str]| git(dir, args).unwrap();
+        run(&r, &["init", "-q", "-b", "main"]);
+        run(&r, &["config", "user.email", "t@t"]);
+        run(&r, &["config", "user.name", "t"]);
+        fs::write(repo.join("a.txt"), "a").unwrap();
+        run(&r, &["add", "."]);
+        run(&r, &["commit", "-qm", "one"]);
+
+        let tree = |name: &str| {
+            let p = base.join(name).to_string_lossy().replace('\\', "/");
+            run(&r, &["worktree", "add", "-q", "-b", name, &p]);
+            p
+        };
+        let (clean, dirty, ahead) = (tree("clean"), tree("dirty"), tree("ahead"));
+        fs::write(Path::new(&dirty).join("new.txt"), "x").unwrap();
+        fs::write(Path::new(&ahead).join("b.txt"), "b").unwrap();
+        run(&ahead, &["add", "."]);
+        run(&ahead, &["commit", "-qm", "two"]);
+
+        let surveys = worktrees_survey(r.clone());
+        let kept = |p: &str| {
+            let canon = canonical(p);
+            surveys.iter().find(|s| canonical(&s.path) == canon).unwrap().kept.clone()
+        };
+        assert_eq!(surveys.len(), 3);
+        assert_eq!(kept(&clean), None);
+        assert_eq!(kept(&dirty).as_deref(), Some("1 uncommitted file"));
+        assert_eq!(kept(&ahead).as_deref(), Some("1 commit not pushed"));
+
+        // Even asked to, git won't remove the dirty one.
+        let listed = |p: &str| {
+            worktrees(&r).into_iter().find(|t| canonical(&t.path) == canonical(p)).unwrap().path
+        };
+        let failed = worktrees_remove(r.clone(), vec![listed(&clean), listed(&dirty)]);
+        let left = worktrees_list(r.clone()).len();
+        let clean_branch = git(&r, &["rev-parse", "--verify", "-q", "refs/heads/clean"]);
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("dirty"));
+        assert_eq!(left, 2);
+        assert!(clean_branch.is_err(), "merged branch goes with its worktree");
     }
 
     #[test]

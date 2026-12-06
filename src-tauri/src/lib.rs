@@ -37,6 +37,8 @@ pub fn run() {
             run::aspire_running,
             run::aspire_stop,
             run::worktrees_list,
+            run::worktrees_survey,
+            run::worktrees_remove,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

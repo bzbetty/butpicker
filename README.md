@@ -83,6 +83,19 @@ second `aspire run` gets `--isolated` added, which gives it random ports and
 its own copy of the user secrets. That applies whichever checkout starts
 second, the main one included.
 
+Agents leave worktrees behind, so **Clean up…** at the foot of the menu
+checks each one and lists those with nothing in them you'd lose. That means no
+uncommitted or untracked files (ignored ones like `node_modules` don't count),
+and no commits missing from both a remote and the main checkout. Ones
+with an app running or a pane open stay too. Each staying row says why. The
+removable ones come ticked unless they were touched in the last hour, since a
+clean, fresh worktree is often an agent that hasn't started yet. Removing them
+runs `git worktree remove` without `--force`, so git still refuses one that
+gained a file since the check. Then `git branch -d` removes the branch where git
+agrees it's merged, and `git worktree prune` clears entries whose folder has
+already gone. `gitbutler/` branches are never deleted. The menu shows on any
+repo with worktrees, even one with nothing to run.
+
 ## Opening a repository
 
 `Ctrl+T` lists every git repository directly under your git root (`C:\git` by
