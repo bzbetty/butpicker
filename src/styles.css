@@ -1546,6 +1546,11 @@ body.resizing-y * {
   white-space: nowrap;
 }
 
+.stray-note.stray-error {
+  color: var(--red, #e5534b);
+  white-space: normal;
+}
+
 .stray-foot {
   display: flex;
   justify-content: flex-end;

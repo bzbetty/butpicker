@@ -36,6 +36,7 @@ pub fn run() {
             run::run_detect,
             run::aspire_running,
             run::aspire_stop,
+            run::aspire_kill,
             run::worktrees_list,
             run::worktrees_survey,
             run::worktrees_remove,

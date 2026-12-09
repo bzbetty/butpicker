@@ -219,6 +219,7 @@ export const emptyBuildConfig = (): BuildConfig => ({
 /** A running AppHost, as `aspire ps` describes it. */
 export interface RunningAppHost {
   appHostPath: string;
+  appHostPid: number | null;
   dashboardUrl: string | null;
   status: string | null;
   /** The linked worktree it runs from, or null for the project's own checkout. */
@@ -318,6 +319,8 @@ export const detectRun = (path: string) => invoke<string | null>("run_detect", {
 /** A running AppHost that belongs to no open project or worktree: a killed agent's leftovers, usually. */
 export interface StrayAppHost {
   appHostPath: string;
+  /** The AppHost process, the only handle left once the folder is gone. */
+  appHostPid: number | null;
   dashboardUrl: string | null;
   status: string | null;
   /** The apphost's folder no longer exists — a deleted worktree's app. */
@@ -353,6 +356,8 @@ export const surveyWorktrees = (path: string) =>
 export const removeWorktrees = (path: string, trees: string[]) =>
   invoke<string[]>("worktrees_remove", { path, trees });
 export const aspireStop = (appHostPath: string) => invoke<void>("aspire_stop", { appHostPath });
+/** Kills the AppHost's process tree: the fallback when its folder is gone. */
+export const aspireKill = (pid: number) => invoke<void>("aspire_kill", { pid });
 export const getSession = () => invoke<Session>("session_get");
 export const saveSession = (open: string[], active: string | null) =>
   invoke<void>("session_save", { open, active });
