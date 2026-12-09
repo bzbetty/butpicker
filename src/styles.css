@@ -1509,6 +1509,50 @@ body.resizing-y * {
   user-select: text;
 }
 
+/* The stray-apps popover: a row per leftover AppHost, with its stop. */
+.stray-pop {
+  width: min(460px, calc(100vw - 20px));
+}
+
+.stray-list {
+  overflow-y: auto;
+  padding: 4px 0;
+}
+
+.stray-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  font-size: 12.5px;
+}
+
+.stray-row:hover {
+  background: #ffffff0a;
+}
+
+.stray-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.stray-note {
+  color: var(--text-dim);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.stray-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+}
+
 .rel-head {
   display: flex;
   align-items: center;
