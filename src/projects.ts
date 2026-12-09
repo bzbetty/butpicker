@@ -315,12 +315,27 @@ export const projectSettingsAll = () =>
 export const saveProjectSettings = (id: string, settings: ProjectSettings) =>
   invoke<void>("project_settings_save", { id, settings });
 export const detectRun = (path: string) => invoke<string | null>("run_detect", { path });
+/** A running AppHost that belongs to no open project or worktree: a killed agent's leftovers, usually. */
+export interface StrayAppHost {
+  appHostPath: string;
+  dashboardUrl: string | null;
+  status: string | null;
+  /** The apphost's folder no longer exists — a deleted worktree's app. */
+  missing: boolean;
+}
+
+/** Each open project's running AppHosts, and the strays that belong to none of them. */
+export interface AspireRunning {
+  byProject: Record<string, RunningAppHost[]>;
+  strays: StrayAppHost[];
+}
+
 /**
- * Keyed by whichever of `paths` has an AppHost running under it or under one
- * of its worktrees.
+ * `byProject` is keyed by whichever of `paths` has an AppHost running under
+ * it or under one of its worktrees.
  */
 export const aspireRunning = (paths: string[]) =>
-  invoke<Record<string, RunningAppHost[]>>("aspire_running", { paths });
+  invoke<AspireRunning>("aspire_running", { paths });
 /** The project's linked worktrees, other than its own checkout. */
 export const listWorktrees = (path: string) => invoke<Worktree[]>("worktrees_list", { path });
 
