@@ -381,12 +381,17 @@ const FRESH_SECS = 3600;
 /**
  * The cleanup list: a checkbox per worktree that's safe to remove, ticked
  * unless it was touched in the last hour, and the reason beside each one
- * that has to stay. `busy` holds worktrees with an app or a pane of ours.
+ * that has to stay. `busy` holds worktrees with a pane of ours. `stoppable`
+ * holds the ones whose only tenant is a running app nothing of ours is
+ * watching — an agent's leftovers, usually — and ticking one of those stops
+ * the app (`aspire stop`) before the remove. They start unticked: stopping a
+ * running app is a choice, not a default.
  */
 function showCleanupMenu(
   anchor: HTMLElement,
   surveys: WorktreeSurvey[],
   busy: Map<string, string>,
+  stoppable: Set<string>,
   remove: (paths: string[]) => void,
 ) {
   document.querySelector(".add-menu")?.remove();
@@ -399,7 +404,13 @@ function showCleanupMenu(
   const list = document.createElement("div");
   list.className = "cleanup-list";
   const boxes: [HTMLInputElement, string][] = [];
-  const rows = surveys.map((s) => ({ ...s, kept: busy.get(s.path) ?? s.kept }));
+  const rows = surveys.map((s) => ({
+    ...s,
+    kept: busy.get(s.path) ?? s.kept,
+    // Only an otherwise-clean worktree offers the stop: one with changes in
+    // it stays kept, since git would refuse the remove anyway.
+    stop: !busy.has(s.path) && !s.kept && stoppable.has(s.path),
+  }));
   // Removable first, then the ones staying.
   rows.sort((a, b) => Number(!!a.kept) - Number(!!b.kept) || (b.idleSecs ?? 0) - (a.idleSecs ?? 0));
   for (const row of rows) {
@@ -410,7 +421,7 @@ function showCleanupMenu(
     const box = document.createElement("input");
     box.type = "checkbox";
     box.disabled = !!row.kept;
-    box.checked = !row.kept && (row.idleSecs ?? Infinity) >= FRESH_SECS;
+    box.checked = !row.kept && !row.stop && (row.idleSecs ?? Infinity) >= FRESH_SECS;
     box.onchange = update;
     if (!row.kept) boxes.push([box, row.path]);
     const name = document.createElement("span");
@@ -418,7 +429,7 @@ function showCleanupMenu(
     name.textContent = worktreeLabel(row.path, row.branch);
     const note = document.createElement("span");
     note.className = "cleanup-note";
-    note.textContent = row.kept ?? idleFor(row.idleSecs);
+    note.textContent = row.kept ?? (row.stop ? "◆ app running — ticking stops it" : idleFor(row.idleSecs));
     line.append(box, name, note);
     list.append(line);
   }
@@ -434,11 +445,15 @@ function showCleanupMenu(
   menu.append(go);
 
   function update() {
-    const n = boxes.filter(([b]) => b.checked).length;
+    const picked = boxes.filter(([b]) => b.checked).map(([, p]) => p);
+    const stops = picked.filter((p) => stoppable.has(p)).length;
+    const n = picked.length;
     head.textContent = boxes.length
       ? `${boxes.length} of ${rows.length} have nothing to lose`
       : "Every worktree has something in it";
-    go.textContent = `Remove ${n} worktree${n === 1 ? "" : "s"} and merged branches`;
+    go.textContent =
+      (stops ? `Stop ${stops} app${stops === 1 ? "" : "s"}, ` : "") +
+      `${stops ? "remove" : "Remove"} ${n} worktree${n === 1 ? "" : "s"} and merged branches`;
     go.disabled = n === 0;
   }
   update();
@@ -681,14 +696,28 @@ export class ProjectView {
     button.textContent = "checking…";
     const surveys = await surveyWorktrees(this.project.path).catch(() => []);
     button.textContent = label;
-    // An app or a pane of ours means it's in use, however clean it looks.
+    // A pane of ours means it's in use, however clean it looks. An app with
+    // no pane is usually a finished agent's leftovers, so those rows offer to
+    // stop the app on the way out rather than blocking the remove forever.
     const busy = new Map<string, string>();
-    for (const host of this.worktreeHosts) if (host.worktree) busy.set(host.worktree, "app running");
     for (const path of this.worktreePanes.keys()) busy.set(path, "pane open");
-    showCleanupMenu(button, surveys, busy, (paths) => void this.removeWorktrees(paths));
+    const apps = new Map<string, string>();
+    for (const host of this.worktreeHosts) {
+      if (host.worktree && !busy.has(host.worktree)) apps.set(host.worktree, host.appHostPath);
+    }
+    showCleanupMenu(button, surveys, busy, new Set(apps.keys()), (paths) =>
+      void this.removeWorktrees(paths, apps),
+    );
   }
 
-  private async removeWorktrees(paths: string[]): Promise<void> {
+  private async removeWorktrees(paths: string[], apps?: Map<string, string>): Promise<void> {
+    const stops = paths.map((p) => apps?.get(p)).filter((h): h is string => !!h);
+    if (stops.length) {
+      this.worktreeButton.textContent = `stopping ${stops.length}…`;
+      // Stopped before the remove, or the app's processes hold files git
+      // can't delete. onStopAspire also re-polls, so the ◆ catches up.
+      for (const appHost of stops) await this.onStopAspire?.(appHost);
+    }
     this.worktreeButton.textContent = `removing ${paths.length}…`;
     const failed = await removeWorktrees(this.project.path, paths).catch((e) => [String(e)]);
     await this.refreshWorktrees();
