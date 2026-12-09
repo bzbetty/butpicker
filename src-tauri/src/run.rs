@@ -90,6 +90,27 @@ pub struct RunningAppHost {
     pub branch: Option<String>,
 }
 
+/// A running AppHost that belongs to no open project or worktree: usually a
+/// killed agent's leftovers, still holding containers and ports.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrayAppHost {
+    pub app_host_path: String,
+    pub dashboard_url: Option<String>,
+    pub status: Option<String>,
+    /// The apphost's folder no longer exists — a deleted worktree's app.
+    pub missing: bool,
+}
+
+/// What `aspire ps` makes of the machine: each open project's AppHosts, and
+/// the strays that belong to none of them.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AspireRunning {
+    pub by_project: HashMap<String, Vec<RunningAppHost>>,
+    pub strays: Vec<StrayAppHost>,
+}
+
 /// Keeps the aspire CLI from flashing a console window on every poll.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -168,14 +189,14 @@ struct Root {
     worktree: Option<Worktree>,
 }
 
-fn read_running(paths: Vec<String>) -> Result<HashMap<String, Vec<RunningAppHost>>, String> {
+fn read_running(paths: Vec<String>) -> Result<AspireRunning, String> {
     let raw = aspire(&["ps", "--format", "Json"])?;
     // The banner and notices go to stderr, but be forgiving of anything that
     // lands ahead of the JSON.
     let json = raw.find('[').map(|i| &raw[i..]).unwrap_or("[]");
     let hosts: Vec<RunningAppHost> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     if hosts.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(AspireRunning::default());
     }
 
     // The projects themselves first, so a worktree that is also open as a
@@ -201,16 +222,34 @@ fn read_running(paths: Vec<String>) -> Result<HashMap<String, Vec<RunningAppHost
 
 /// Credits each AppHost to the most specific folder it sits under, so one in
 /// a worktree nested inside the repo, as Claude Code makes them, counts as
-/// the worktree's rather than the repo's own.
-fn assign(hosts: Vec<RunningAppHost>, roots: &[Root]) -> HashMap<String, Vec<RunningAppHost>> {
+/// the worktree's rather than the repo's own. The ones under no folder at
+/// all — a deleted worktree's app, or a repo that isn't open — come back as
+/// strays rather than being dropped: they're exactly the leftovers a killed
+/// agent runs up, and invisible is how they survive for days.
+fn assign(hosts: Vec<RunningAppHost>, roots: &[Root]) -> AspireRunning {
     let mut running: HashMap<String, Vec<RunningAppHost>> = HashMap::new();
+    let mut strays = Vec::new();
+    let mut stray = |host: RunningAppHost, missing: bool| {
+        strays.push(StrayAppHost {
+            app_host_path: host.app_host_path,
+            dashboard_url: host.dashboard_url,
+            status: host.status,
+            missing,
+        });
+    };
     for mut host in hosts {
-        let Some(at) = canonical(&host.app_host_path) else { continue };
+        // canonicalize fails when the path has gone, which an agent's removed
+        // worktree has.
+        let Some(at) = canonical(&host.app_host_path) else {
+            stray(host, true);
+            continue;
+        };
         let Some(root) = roots
             .iter()
             .filter(|r| at.starts_with(&r.canonical))
             .max_by_key(|r| r.canonical.components().count())
         else {
+            stray(host, false);
             continue;
         };
         if let Some(tree) = &root.worktree {
@@ -219,7 +258,7 @@ fn assign(hosts: Vec<RunningAppHost>, roots: &[Root]) -> HashMap<String, Vec<Run
         }
         running.entry(root.project.clone()).or_default().push(host);
     }
-    running
+    AspireRunning { by_project: running, strays }
 }
 
 /// The project's other worktrees, the ones somewhere to run besides its own
@@ -349,9 +388,7 @@ pub fn worktrees_remove(path: String, trees: Vec<String>) -> Vec<String> {
 /// One `aspire ps` answers for every project, and it takes a second or two,
 /// so it runs off the main thread.
 #[tauri::command]
-pub async fn aspire_running(
-    paths: Vec<String>,
-) -> Result<HashMap<String, Vec<RunningAppHost>>, String> {
+pub async fn aspire_running(paths: Vec<String>) -> Result<AspireRunning, String> {
     tauri::async_runtime::spawn_blocking(move || read_running(paths))
         .await
         .map_err(|e| e.to_string())?
@@ -467,7 +504,8 @@ mod tests {
         let running = assign(vec![host(&agent), host(&main), host(&feature)], &roots);
         let _ = fs::remove_dir_all(&base);
 
-        let hosts = &running[&repo.to_string_lossy().into_owned()];
+        assert!(running.strays.is_empty());
+        let hosts = &running.by_project[&repo.to_string_lossy().into_owned()];
         let by_branch = |b: Option<&str>| {
             hosts.iter().find(|h| h.branch.as_deref() == b).map(|h| h.app_host_path.clone())
         };
@@ -475,5 +513,36 @@ mod tests {
         assert_eq!(by_branch(None), Some(main.to_string_lossy().into_owned()));
         assert_eq!(by_branch(Some("agent-branch")), Some(agent.to_string_lossy().into_owned()));
         assert_eq!(by_branch(Some("feature")), Some(feature.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn unmatched_apphosts_come_back_as_strays() {
+        let base = std::env::temp_dir().join(format!("butpicker-stray-{}", std::process::id()));
+        let repo = base.join("repo");
+        let elsewhere = base.join("other").join("App.AppHost");
+        fs::create_dir_all(repo.join("App.AppHost")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let owned = repo.join("App.AppHost").join("App.AppHost.csproj");
+        let outside = elsewhere.join("App.AppHost.csproj");
+        for file in [&owned, &outside] {
+            fs::write(file, "").unwrap();
+        }
+        let gone = base.join("deleted-worktree").join("App.AppHost.csproj");
+
+        let roots = vec![root(&repo, &repo, None)];
+        let running = assign(vec![host(&owned), host(&outside), host(&gone)], &roots);
+        let _ = fs::remove_dir_all(&base);
+
+        assert_eq!(running.by_project[&repo.to_string_lossy().into_owned()].len(), 1);
+        assert_eq!(running.strays.len(), 2);
+        let missing = |p: &Path| {
+            running
+                .strays
+                .iter()
+                .find(|s| s.app_host_path == p.to_string_lossy())
+                .map(|s| s.missing)
+        };
+        assert_eq!(missing(&outside), Some(false), "exists but matches no open project");
+        assert_eq!(missing(&gone), Some(true), "its worktree has been deleted");
     }
 }
