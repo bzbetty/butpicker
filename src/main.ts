@@ -31,6 +31,7 @@ import {
   type MyPr,
   type Release,
   type RunningAppHost,
+  type StrayAppHost,
   worktreeName,
 } from "./projects";
 import {
@@ -269,17 +270,19 @@ function refreshAspire(maxAgeMs: number): Promise<void> {
   if (ids.length === 0) return Promise.resolve();
   const paths = ids.map((id) => views.get(id)!.project.path);
   aspireInFlight = aspireRunning(paths)
-    .then((running) => {
+    .then((answer) => {
       aspireCheckedAt = Date.now();
       let changed = false;
       ids.forEach((id, i) => {
-        const next = running[paths[i]] ?? [];
+        const next = answer.byProject[paths[i]] ?? [];
         const previous = aspireState.get(id) ?? [];
         if (next.length) aspireState.set(id, next);
         else aspireState.delete(id);
         views.get(id)?.setAspire(next);
         if (badgeKey(previous) !== badgeKey(next)) changed = true;
       });
+      strayHosts = answer.strays;
+      renderStrays();
       if (changed) renderTabs();
     })
     // No aspire CLI, or it failed: leave the last answer standing.
@@ -289,6 +292,114 @@ function refreshAspire(maxAgeMs: number): Promise<void> {
     });
   return aspireInFlight;
 }
+
+/* ------------------------------------------------------------- stray apps */
+
+/**
+ * AppHosts that `aspire ps` reports but no open tab accounts for. Usually a
+ * killed agent's leftovers — the app, its dcp and its containers run for days
+ * unless someone notices, and nothing used to show them.
+ */
+let strayHosts: StrayAppHost[] = [];
+const straysBtn = document.getElementById("strays-btn") as HTMLButtonElement;
+const straysPop = document.getElementById("strays-pop") as HTMLDivElement;
+
+/** The last few path segments: enough to say whose leftovers they are. */
+function strayLabel(stray: StrayAppHost): string {
+  const parts = stray.appHostPath.split(/[\\/]/).filter(Boolean);
+  return parts.slice(-3).join("\\");
+}
+
+function renderStrays(): void {
+  straysBtn.classList.toggle("hidden", strayHosts.length === 0);
+  if (strayHosts.length === 0) {
+    toggleStrays(false);
+    return;
+  }
+  straysBtn.className = "rel-btn age-stale";
+  straysBtn.classList.toggle("on", !straysPop.classList.contains("hidden"));
+  straysBtn.textContent = `◆ ${strayHosts.length} stray app${strayHosts.length === 1 ? "" : "s"}`;
+  straysBtn.title =
+    "Aspire apps running that no open project accounts for — agents' leftovers, usually.\nClick to see and stop them.";
+  if (!straysPop.classList.contains("hidden")) renderStraysPop();
+}
+
+function renderStraysPop(): void {
+  straysPop.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "rel-head";
+  const heading = document.createElement("h2");
+  heading.textContent = "Stray Aspire apps";
+  const sub = document.createElement("span");
+  sub.className = "muted";
+  sub.textContent = "running, but no open project accounts for them";
+  head.append(heading, sub);
+  straysPop.appendChild(head);
+
+  const list = document.createElement("div");
+  list.className = "stray-list";
+  for (const stray of strayHosts) {
+    const row = document.createElement("div");
+    row.className = "stray-row";
+    const name = document.createElement("span");
+    name.className = "stray-name";
+    name.textContent = strayLabel(stray);
+    name.title = stray.appHostPath;
+    const note = document.createElement("span");
+    note.className = "stray-note";
+    note.textContent = stray.missing ? "folder deleted" : "not an open project";
+    row.append(name, note);
+    if (stray.dashboardUrl) {
+      const dash = document.createElement("button");
+      dash.className = "pane-btn";
+      dash.textContent = "◉";
+      dash.title = `Open the Aspire dashboard\n${stray.dashboardUrl}`;
+      dash.onclick = () => void openUrl(stray.dashboardUrl!);
+      row.appendChild(dash);
+    }
+    const stop = document.createElement("button");
+    stop.className = "pane-btn";
+    stop.textContent = "■";
+    stop.title = "Stop the app (aspire stop)";
+    stop.onclick = () => void stopStrays([stray]);
+    row.appendChild(stop);
+    list.appendChild(row);
+  }
+  straysPop.appendChild(list);
+
+  const footer = document.createElement("div");
+  footer.className = "stray-foot";
+  const all = document.createElement("button");
+  all.className = "btn";
+  all.textContent = `Stop all ${strayHosts.length}`;
+  all.onclick = () => void stopStrays([...strayHosts]);
+  footer.appendChild(all);
+  straysPop.appendChild(footer);
+}
+
+async function stopStrays(strays: StrayAppHost[]): Promise<void> {
+  for (const stray of strays) await aspireStop(stray.appHostPath).catch(() => {});
+  // Strays only come back with a poll, so ask again now rather than showing a
+  // stopped app for another half minute.
+  aspireCheckedAt = 0;
+  await refreshAspire(0);
+  renderStrays();
+}
+
+function toggleStrays(open = straysPop.classList.contains("hidden")): void {
+  straysPop.classList.toggle("hidden", !open);
+  if (open) renderStraysPop();
+  straysBtn.classList.toggle("on", open);
+  if (!open && straysBtn.classList.contains("hidden")) return;
+  if (!open) currentView()?.active.focus();
+}
+
+straysBtn.onclick = () => toggleStrays();
+document.addEventListener("pointerdown", (e) => {
+  if (straysPop.classList.contains("hidden")) return;
+  const target = e.target as Node;
+  if (!straysPop.contains(target) && !straysBtn.contains(target)) toggleStrays(false);
+});
 
 function startStatusPolling(): void {
   clearInterval(statusTimer);
