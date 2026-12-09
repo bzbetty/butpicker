@@ -78,6 +78,8 @@ pub fn run_detect(path: String) -> Option<String> {
 pub struct RunningAppHost {
     pub app_host_path: String,
     #[serde(default)]
+    pub app_host_pid: Option<u32>,
+    #[serde(default)]
     pub dashboard_url: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
@@ -96,6 +98,9 @@ pub struct RunningAppHost {
 #[serde(rename_all = "camelCase")]
 pub struct StrayAppHost {
     pub app_host_path: String,
+    /// The AppHost process, for when `aspire stop` can't help: it refuses an
+    /// apphost path that no longer exists.
+    pub app_host_pid: Option<u32>,
     pub dashboard_url: Option<String>,
     pub status: Option<String>,
     /// The apphost's folder no longer exists — a deleted worktree's app.
@@ -229,9 +234,13 @@ fn read_running(paths: Vec<String>) -> Result<AspireRunning, String> {
 fn assign(hosts: Vec<RunningAppHost>, roots: &[Root]) -> AspireRunning {
     let mut running: HashMap<String, Vec<RunningAppHost>> = HashMap::new();
     let mut strays = Vec::new();
-    let mut stray = |host: RunningAppHost, missing: bool| {
+    let mut stray = |host: RunningAppHost| {
+        // Checked directly rather than inferred from the canonicalize failure
+        // below: access denied or a broken junction isn't "folder deleted".
+        let missing = !Path::new(&host.app_host_path).exists();
         strays.push(StrayAppHost {
             app_host_path: host.app_host_path,
+            app_host_pid: host.app_host_pid,
             dashboard_url: host.dashboard_url,
             status: host.status,
             missing,
@@ -241,7 +250,7 @@ fn assign(hosts: Vec<RunningAppHost>, roots: &[Root]) -> AspireRunning {
         // canonicalize fails when the path has gone, which an agent's removed
         // worktree has.
         let Some(at) = canonical(&host.app_host_path) else {
-            stray(host, true);
+            stray(host);
             continue;
         };
         let Some(root) = roots
@@ -249,7 +258,7 @@ fn assign(hosts: Vec<RunningAppHost>, roots: &[Root]) -> AspireRunning {
             .filter(|r| at.starts_with(&r.canonical))
             .max_by_key(|r| r.canonical.components().count())
         else {
-            stray(host, false);
+            stray(host);
             continue;
         };
         if let Some(tree) = &root.worktree {
@@ -403,6 +412,36 @@ pub async fn aspire_stop(app_host_path: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The fallback for a stray whose apphost folder is gone: `aspire stop`
+/// refuses a path that doesn't exist, so the process tree is all that's left
+/// to act on. Containers survive this; PodmanJanitor collects them once the
+/// creator process is dead.
+#[tauri::command]
+pub async fn aspire_kill(pid: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("kill");
+            cmd.arg(pid.to_string());
+            cmd
+        };
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +449,7 @@ mod tests {
     fn host(path: &Path) -> RunningAppHost {
         RunningAppHost {
             app_host_path: path.to_string_lossy().into_owned(),
+            app_host_pid: None,
             dashboard_url: None,
             status: None,
             worktree: None,

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  aspireKill,
   aspireRunning,
   aspireStop,
   azureOptions,
@@ -92,8 +93,14 @@ async function openProject(project: Project): Promise<void> {
   // now, not on a poll from half a minute ago.
   view.beforeRun = () => refreshAspire(0);
   view.onStopAspire = async (appHostPath) => {
-    await aspireStop(appHostPath).catch(() => {});
+    // Whether it worked matters to the caller: cleanup mustn't remove a
+    // worktree whose app is still holding files there.
+    const stopped = await aspireStop(appHostPath).then(
+      () => true,
+      () => false,
+    );
     await refreshAspire(0);
+    return stopped;
   };
   view.element.classList.add("hidden");
   viewsEl.appendChild(view.element);
@@ -264,10 +271,26 @@ const badgeKey = (hosts: RunningAppHost[]) =>
   hosts.map((h) => `${h.worktree}|${h.branch}|${h.dashboardUrl}`).join("\n");
 
 function refreshAspire(maxAgeMs: number): Promise<void> {
-  if (aspireInFlight) return aspireInFlight;
+  if (aspireInFlight) {
+    // A forced refresh (after a stop, before a run) mustn't settle for a poll
+    // that was already running: it started earlier, so it may still see the
+    // app. Let it finish, then ask again.
+    const inFlight = aspireInFlight;
+    return maxAgeMs === 0 ? inFlight.then(() => refreshAspire(0)) : inFlight;
+  }
   if (Date.now() - aspireCheckedAt < maxAgeMs) return Promise.resolve();
-  const ids = [...views.keys()].filter((id) => detectedRun.get(id));
-  if (ids.length === 0) return Promise.resolve();
+  const ids = [...views.keys()];
+  // Only a project with a detected AppHost makes `aspire ps` worth running —
+  // but once it does run, every open tab's path takes part in the matching,
+  // so a tab that's still detecting isn't shown among the strays.
+  if (!ids.some((id) => detectedRun.get(id))) {
+    // No poll will run, so a strays list from when there was one is stale.
+    if (strayHosts.length) {
+      strayHosts = [];
+      renderStrays();
+    }
+    return Promise.resolve();
+  }
   const paths = ids.map((id) => views.get(id)!.project.path);
   aspireInFlight = aspireRunning(paths)
     .then((answer) => {
@@ -301,6 +324,10 @@ function refreshAspire(maxAgeMs: number): Promise<void> {
  * unless someone notices, and nothing used to show them.
  */
 let strayHosts: StrayAppHost[] = [];
+/** Strays whose stop is still running, so their buttons sit disabled. */
+const strayStopping = new Set<string>();
+/** What the last stop attempt said went wrong, shown in place of the note. */
+const strayErrors = new Map<string, string>();
 const straysBtn = document.getElementById("strays-btn") as HTMLButtonElement;
 const straysPop = document.getElementById("strays-pop") as HTMLDivElement;
 
@@ -345,9 +372,16 @@ function renderStraysPop(): void {
     name.className = "stray-name";
     name.textContent = strayLabel(stray);
     name.title = stray.appHostPath;
+    const busy = strayStopping.has(stray.appHostPath);
+    const error = strayErrors.get(stray.appHostPath);
     const note = document.createElement("span");
     note.className = "stray-note";
-    note.textContent = stray.missing ? "folder deleted" : "not an open project";
+    if (busy) note.textContent = "stopping…";
+    else if (error) {
+      note.textContent = `stop failed: ${error}`;
+      note.title = error;
+      note.classList.add("stray-error");
+    } else note.textContent = stray.missing ? "folder deleted" : "not an open project";
     row.append(name, note);
     if (stray.dashboardUrl) {
       const dash = document.createElement("button");
@@ -360,7 +394,10 @@ function renderStraysPop(): void {
     const stop = document.createElement("button");
     stop.className = "pane-btn";
     stop.textContent = "■";
-    stop.title = "Stop the app (aspire stop)";
+    stop.title = stray.missing
+      ? "Stop the app (its folder is gone, so this kills the AppHost process)"
+      : "Stop the app (aspire stop)";
+    stop.disabled = busy;
     stop.onclick = () => void stopStrays([stray]);
     row.appendChild(stop);
     list.appendChild(row);
@@ -372,16 +409,37 @@ function renderStraysPop(): void {
   const all = document.createElement("button");
   all.className = "btn";
   all.textContent = `Stop all ${strayHosts.length}`;
+  all.disabled = strayStopping.size > 0;
   all.onclick = () => void stopStrays([...strayHosts]);
   footer.appendChild(all);
   straysPop.appendChild(footer);
 }
 
 async function stopStrays(strays: StrayAppHost[]): Promise<void> {
-  for (const stray of strays) await aspireStop(stray.appHostPath).catch(() => {});
-  // Strays only come back with a poll, so ask again now rather than showing a
-  // stopped app for another half minute.
-  aspireCheckedAt = 0;
+  const mine = strays.filter((s) => !strayStopping.has(s.appHostPath));
+  if (mine.length === 0) return;
+  for (const stray of mine) {
+    strayStopping.add(stray.appHostPath);
+    strayErrors.delete(stray.appHostPath);
+  }
+  renderStrays();
+  await Promise.all(
+    mine.map(async (stray) => {
+      try {
+        // `aspire stop` refuses an apphost path that no longer exists, so a
+        // deleted worktree's app can only be stopped through its process.
+        if (stray.missing && stray.appHostPid != null) await aspireKill(stray.appHostPid);
+        else await aspireStop(stray.appHostPath);
+      } catch (e) {
+        strayErrors.set(stray.appHostPath, String(e));
+      } finally {
+        strayStopping.delete(stray.appHostPath);
+      }
+    }),
+  );
+  // Strays only go away with a poll, so ask again now rather than showing a
+  // stopped app for another half minute. refreshAspire(0) re-polls even if a
+  // poll from before the stop is still in flight.
   await refreshAspire(0);
   renderStrays();
 }
@@ -1492,6 +1550,7 @@ window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (!modalEl.classList.contains("hidden")) requestCloseModal();
   else if (!releasesPop.classList.contains("hidden")) toggleReleases(false);
+  else if (!straysPop.classList.contains("hidden")) toggleStrays(false);
 });
 
 window.addEventListener("resize", () => currentView()?.fitAll());
