@@ -57,6 +57,14 @@ That's a firehose on a chatty app, and `☷` switches back. `■` runs
 `aspire stop`. Closing the pane stops watching but leaves the app running. When the app exits,
 the overlay offers **Run here**.
 
+An AppHost that `aspire ps` reports but no open project or worktree accounts
+for — a killed agent's leftovers in a deleted worktree, or a repo that isn't
+open — used to be invisible, left running for days with its containers. Those
+now show as an amber **◆ N stray apps** button at the right of the tab bar.
+Clicking it lists each one with its dashboard (`◉`) and a stop (`■`), plus
+**Stop all**; a stray in a deleted folder says so. The check only runs while
+some open tab has an AppHost, since that's what triggers the `aspire ps` poll.
+
 Every 30 seconds, while the window has focus, one `aspire ps` call checks every
 open AppHost. It also runs when you switch tabs or press `▶`. A running app
 puts a purple `◆` on its tab. Click it, or `◉` in the run pane, to open the
@@ -86,8 +94,11 @@ second, the main one included.
 Agents leave worktrees behind, so **Clean up…** at the foot of the menu
 checks each one and lists those with nothing in them you'd lose. That means no
 uncommitted or untracked files (ignored ones like `node_modules` don't count),
-and no commits missing from both a remote and the main checkout. Ones
-with an app running or a pane open stay too. Each staying row says why. The
+and no commits missing from both a remote and the main checkout. Ones with a
+pane open stay. A clean worktree whose only tenant is a running app — a
+finished agent's leftovers, usually — can be ticked, and ticking it runs
+`aspire stop` there before the remove; it starts unticked, since stopping a
+running app is a choice, not a default. Each staying row says why. The
 removable ones come ticked unless they were touched in the last hour, since a
 clean, fresh worktree is often an agent that hasn't started yet. Removing them
 runs `git worktree remove` without `--force`, so git still refuses one that

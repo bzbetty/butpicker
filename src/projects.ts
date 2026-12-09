@@ -219,6 +219,7 @@ export const emptyBuildConfig = (): BuildConfig => ({
 /** A running AppHost, as `aspire ps` describes it. */
 export interface RunningAppHost {
   appHostPath: string;
+  appHostPid: number | null;
   dashboardUrl: string | null;
   status: string | null;
   /** The linked worktree it runs from, or null for the project's own checkout. */
@@ -315,12 +316,29 @@ export const projectSettingsAll = () =>
 export const saveProjectSettings = (id: string, settings: ProjectSettings) =>
   invoke<void>("project_settings_save", { id, settings });
 export const detectRun = (path: string) => invoke<string | null>("run_detect", { path });
+/** A running AppHost that belongs to no open project or worktree: a killed agent's leftovers, usually. */
+export interface StrayAppHost {
+  appHostPath: string;
+  /** The AppHost process, the only handle left once the folder is gone. */
+  appHostPid: number | null;
+  dashboardUrl: string | null;
+  status: string | null;
+  /** The apphost's folder no longer exists — a deleted worktree's app. */
+  missing: boolean;
+}
+
+/** Each open project's running AppHosts, and the strays that belong to none of them. */
+export interface AspireRunning {
+  byProject: Record<string, RunningAppHost[]>;
+  strays: StrayAppHost[];
+}
+
 /**
- * Keyed by whichever of `paths` has an AppHost running under it or under one
- * of its worktrees.
+ * `byProject` is keyed by whichever of `paths` has an AppHost running under
+ * it or under one of its worktrees.
  */
 export const aspireRunning = (paths: string[]) =>
-  invoke<Record<string, RunningAppHost[]>>("aspire_running", { paths });
+  invoke<AspireRunning>("aspire_running", { paths });
 /** The project's linked worktrees, other than its own checkout. */
 export const listWorktrees = (path: string) => invoke<Worktree[]>("worktrees_list", { path });
 
@@ -338,6 +356,8 @@ export const surveyWorktrees = (path: string) =>
 export const removeWorktrees = (path: string, trees: string[]) =>
   invoke<string[]>("worktrees_remove", { path, trees });
 export const aspireStop = (appHostPath: string) => invoke<void>("aspire_stop", { appHostPath });
+/** Kills the AppHost's process tree: the fallback when its folder is gone. */
+export const aspireKill = (pid: number) => invoke<void>("aspire_kill", { pid });
 export const getSession = () => invoke<Session>("session_get");
 export const saveSession = (open: string[], active: string | null) =>
   invoke<void>("session_save", { open, active });
